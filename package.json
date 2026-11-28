@@ -1,0 +1,35 @@
+{
+  "name": "@sorobanagents/agentrail-x402",
+  "version": "1.0.0",
+  "description": "2-Line HTTP 402 Payment Required Express Middleware & Autonomous Micro-Streaming Gateway for Stellar Soroban",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node test/test-middleware.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SorobanAgents/agentrail-x402.git"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "x402",
+    "http-402",
+    "payment-required",
+    "express-middleware",
+    "ai-agents",
+    "micro-streaming",
+    "paywall-bypass"
+  ],
+  "author": "SorobanAgents <sparkysolutions10@gmail.com>",
+  "license": "MIT",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
