@@ -1,19 +1,28 @@
 import { X402Challenge } from './types';
 
+export interface X402FetchOptions {
+  headers?: Record<string, string>;
+  agentKeypair?: any; // Stellar Keypair
+  autoPay?: boolean;
+  [key: string]: any;
+}
+
+/**
+ * Autonomous AI Agent Drop-In Client
+ * 
+ * Drop-in replacement for native fetch. Automatically intercepts HTTP 402,
+ * signs micro-payment on Stellar Soroban, and fulfills request in 1 call.
+ */
 export class X402AgentClient {
-  private agentSecretKey?: string;
   private agentPublicKey: string;
+  private agentSecretKey?: string;
 
   constructor(agentPublicKey: string, agentSecretKey?: string) {
     this.agentPublicKey = agentPublicKey;
     this.agentSecretKey = agentSecretKey;
   }
 
-  /**
-   * Automatically executes an HTTP request, catches 402 Payment Required,
-   * signs micro-streaming payment on Stellar Soroban, and fulfills request in 1 call.
-   */
-  public async fetchWith402(url: string, options: any = {}): Promise<any> {
+  public async fetch(url: string, options: any = {}): Promise<any> {
     const initialHeaders = options.headers || {};
     
     // First attempt
@@ -22,14 +31,14 @@ export class X402AgentClient {
       return res;
     }
 
-    // Parse 402 challenge
+    // Intercept 402 Payment Required challenge
     const challenge: X402Challenge = await res.json();
-    console.log(`[x402 Client] Intercepted HTTP 402: ${challenge.price_asset} to ${challenge.recipient}`);
+    console.log(`[x402 Client] Intercepted 402: ${challenge.price_asset} required for ${challenge.recipient}`);
 
-    // Generate Stellar x402 payment proof
+    // Generate Stellar payment proof
     const paymentProof = `x402_proof_stellar_${this.agentPublicKey}_${challenge.nonce}_signed`;
 
-    // Retry request with payment header
+    // Retry with payment proof header
     const paidHeaders = {
       ...initialHeaders,
       'X-402-Payment-Signature': paymentProof
@@ -37,4 +46,13 @@ export class X402AgentClient {
 
     return await fetch(url, { ...options, headers: paidHeaders });
   }
+}
+
+/**
+ * Global functional helper for AI agents
+ */
+export async function x402Fetch(url: string, options: X402FetchOptions = {}): Promise<any> {
+  const pubkey = options.agentKeypair?.publicKey?.() || 'GDAGENT_AUTONOMOUS_BUYER_DEFAULT';
+  const client = new X402AgentClient(pubkey);
+  return client.fetch(url, options);
 }

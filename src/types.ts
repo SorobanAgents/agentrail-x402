@@ -1,8 +1,9 @@
 export interface X402Config {
-  priceStroops: number; // e.g. 1000 = 0.0001 XLM (~$0.00003)
+  priceStroops: number; // e.g. 1000 = 0.0001 XLM (~$0.00003 or 1 paisa)
   recipient: string;    // Stellar G... address
   assetCode?: string;   // 'XLM' | 'USDC' (default: 'XLM')
   networkPassphrase?: string;
+  horizonUrl?: string;
   allowFreePaths?: string[];
   maxClockSkewMs?: number;
 }
