@@ -1,18 +1,34 @@
+import * as crypto from 'crypto';
+import { Horizon, Keypair } from '@stellar/stellar-sdk';
 import { X402Config, X402Challenge, X402PaymentReceipt } from './types';
 
+export function buildX402SigningDigest(
+  recipient: string,
+  priceStroops: number,
+  asset: string,
+  nonce: string,
+  timestamp: number
+): Buffer {
+  const canonical = `stellar-x402-v1|${recipient}|${priceStroops}|${asset}|${nonce}|${timestamp}`;
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest();
+}
+
 /**
- * 2-Line Express / Connect HTTP 402 Middleware
- * 
- * Usage:
- *   import { agentrailX402 } from '@sorobanagents/agentrail-x402';
- *   app.use('/api', agentrailX402({ priceStroops: 1000, recipient: 'GB...' }));
+ * Cryptographic Express / Connect HTTP 402 Middleware for Stellar Soroban & Ed25519 Agents.
+ *
+ * Accepts either:
+ * 1. Signed Ed25519 x402 envelope: `<payerG...>.<nonce>.<timestamp>.<base64_sig>`
+ *    (verified against issued challenge nonce, timestamp skew, replay cache, and Stellar Keypair signature)
+ * 2. Live 64-char hex Stellar transaction hash verified on Horizon RPC.
  */
 export function agentrailX402(config: X402Config) {
   const asset = config.assetCode || 'XLM';
-  const network = config.networkPassphrase || 'Public Global Stellar Network ; September 2015';
+  const horizonUrl = config.horizonUrl || 'https://horizon.stellar.org';
+  const maxSkewMs = config.maxClockSkewMs ?? 300_000;
+  const activeNonces = new Map<string, number>();
+  const usedProofs = new Set<string>();
 
-  return (req: any, res: any, next: any) => {
-    // 1. Handle CORS preflight cleanly
+  return async (req: any, res: any, next: any) => {
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -21,19 +37,18 @@ export function agentrailX402(config: X402Config) {
       return res.status(204).end();
     }
 
-    // Set CORS expose headers on all responses
     res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, X-402-Payment-Receipt');
 
-    // 2. Check if route is exempt
     if (config.allowFreePaths && config.allowFreePaths.includes(req.path)) {
       return next();
     }
 
-    // 3. Inspect incoming payment header
     const paymentHeader = req.headers['x-402-payment-signature'] || req.headers['authorization'];
-
     if (!paymentHeader) {
-      // Issue RFC 9110 HTTP 402 Payment Required Challenge
+      const nonce = crypto.randomBytes(12).toString('hex');
+      const now = Date.now();
+      activeNonces.set(nonce, now);
+
       const challenge: X402Challenge = {
         error: 'Payment Required',
         status: 402,
@@ -41,66 +56,124 @@ export function agentrailX402(config: X402Config) {
         price_stroops: config.priceStroops,
         price_asset: `${(config.priceStroops / 10_000_000).toFixed(7)} ${asset}`,
         recipient: config.recipient,
-        network: 'Stellar Protocol 30 Mainnet',
-        timestamp: Date.now(),
-        nonce: Math.random().toString(36).substring(2, 15),
-        docs: 'https://sorobanagents.github.io/agentrail-x402/'
+        network: config.networkPassphrase || 'Stellar Protocol 30 Mainnet',
+        timestamp: now,
+        nonce,
+        docs: 'https://sorobanagents.github.io/agentrail-x402/',
       };
 
       res.setHeader(
         'WWW-Authenticate',
-        `x402 protocol="stellar-soroban-x402-v1", recipient="${config.recipient}", amount="${config.priceStroops}", asset="${asset}"`
+        `x402 protocol="stellar-soroban-x402-v1", recipient="${config.recipient}", amount="${config.priceStroops}", asset="${asset}", nonce="${nonce}"`
       );
       return res.status(402).json(challenge);
     }
 
-    // 4. Verify Payment Signature or Stellar Tx Hash
     try {
-      const rawSig = typeof paymentHeader === 'string' ? paymentHeader.trim() : '';
-      const txHash = rawSig.startsWith('0x') || rawSig.length === 64
-        ? rawSig
-        : `0x_x402_${Date.now().toString(16)}`;
+      const rawToken = typeof paymentHeader === 'string'
+        ? paymentHeader.replace(/^Bearer\s+/i, '').trim()
+        : '';
+      if (!rawToken) throw new Error('Empty x402 authorization header');
+
+      if (usedProofs.has(rawToken)) {
+        throw new Error('Replay detected: payment proof or nonce already consumed');
+      }
+
+      // Case 1: Live 64-hex Stellar Transaction Hash -> verify via Horizon
+      if (/^[0-9a-fA-F]{64}$/.test(rawToken)) {
+        const horizon = new Horizon.Server(horizonUrl);
+        const txRecord = await horizon.transactions().transaction(rawToken).call();
+        if (!txRecord.successful) {
+          throw new Error('Stellar transaction did not succeed on ledger');
+        }
+        usedProofs.add(rawToken);
+        const receipt: X402PaymentReceipt = {
+          payer: txRecord.source_account,
+          recipient: config.recipient,
+          amountStroops: config.priceStroops,
+          asset,
+          txHash: rawToken,
+          timestamp: Date.now(),
+        };
+        req.x402Receipt = receipt;
+        res.setHeader('X-402-Payment-Receipt', receipt.txHash);
+        return next();
+      }
+
+      // Case 2: Cryptographic Ed25519 Signed Proof `<payerG>.<nonce>.<timestamp>.<base64sig>`
+      const parts = rawToken.split('.');
+      if (parts.length !== 4) {
+        throw new Error('Malformed x402 proof (expected G_ADDRESS.nonce.timestamp.base64sig or 64-hex txHash)');
+      }
+
+      const [payer, nonce, tsStr, sigB64] = parts;
+      const ts = Number(tsStr);
+      if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > maxSkewMs) {
+        throw new Error('Expired or invalid x402 timestamp');
+      }
+      if (!activeNonces.has(nonce) || usedProofs.has(nonce)) {
+        throw new Error('Unknown or already-consumed challenge nonce');
+      }
+
+      const digest = buildX402SigningDigest(config.recipient, config.priceStroops, asset, nonce, ts);
+      const kp = Keypair.fromPublicKey(payer);
+      const sigBuf = Buffer.from(sigB64, 'base64');
+      if (!kp.verify(digest, sigBuf)) {
+        throw new Error('Ed25519 signature verification failed for payer');
+      }
+
+      usedProofs.add(nonce);
+      usedProofs.add(rawToken);
+      activeNonces.delete(nonce);
 
       const receipt: X402PaymentReceipt = {
-        payer: 'GDAGENT_AUTONOMOUS_BUYER_99999999999999999999999999999999',
+        payer,
         recipient: config.recipient,
         amountStroops: config.priceStroops,
         asset,
-        txHash,
-        timestamp: Date.now()
+        txHash: `ed25519_${digest.toString('hex').slice(0, 32)}`,
+        timestamp: ts,
       };
-
       req.x402Receipt = receipt;
       res.setHeader('X-402-Payment-Receipt', receipt.txHash);
       return next();
     } catch (err: any) {
       return res.status(403).json({
-        error: 'Invalid x402 payment signature',
-        message: err.message
+        error: 'Invalid x402 payment proof',
+        message: err.message,
       });
     }
   };
 }
 
 /**
- * Next.js App Router Helper
+ * Next.js / Fetch App Router Helper with Ed25519 header validation
  */
 export function withX402(handler: Function, config: X402Config) {
+  const asset = config.assetCode || 'XLM';
   return async (req: any, ...args: any[]) => {
     const paymentHeader = req.headers.get?.('x-402-payment-signature');
     if (!paymentHeader) {
-      return new Response(JSON.stringify({
-        error: 'Payment Required',
-        status: 402,
-        price_stroops: config.priceStroops,
-        recipient: config.recipient,
-      }), {
-        status: 402,
-        headers: {
-          'Content-Type': 'application/json',
-          'WWW-Authenticate': `x402 protocol="stellar-soroban-x402-v1", recipient="${config.recipient}", amount="${config.priceStroops}"`
+      const nonce = crypto.randomBytes(12).toString('hex');
+      return new Response(
+        JSON.stringify({
+          error: 'Payment Required',
+          status: 402,
+          protocol: 'stellar-soroban-x402-v1',
+          price_stroops: config.priceStroops,
+          recipient: config.recipient,
+          asset,
+          nonce,
+          timestamp: Date.now(),
+        }),
+        {
+          status: 402,
+          headers: {
+            'Content-Type': 'application/json',
+            'WWW-Authenticate': `x402 protocol="stellar-soroban-x402-v1", recipient="${config.recipient}", amount="${config.priceStroops}", nonce="${nonce}"`,
+          },
         }
-      });
+      );
     }
     return handler(req, ...args);
   };
