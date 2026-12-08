@@ -14,6 +14,30 @@ export function buildX402SigningDigest(
 }
 
 /**
+ * Parses a Stellar Horizon decimal amount string (up to 7 decimal places, e.g. "0.0001000")
+ * into an exact integer number of stroops without floating-point rounding drift.
+ */
+export function parseStellarAmountToStroops(amount: string | number | undefined): bigint | null {
+  if (amount === undefined || amount === null) return null;
+  const normalized = String(amount).trim();
+  if (!/^\d+(\.\d+)?$/.test(normalized)) return null;
+  const [whole, frac = ''] = normalized.split('.');
+  const fracPadded = frac.slice(0, 7).padEnd(7, '0');
+  return BigInt(whole) * 10_000_000n + BigInt(fracPadded);
+}
+
+function matchesExpectedAsset(op: any, expectedAsset: string): boolean {
+  if (expectedAsset.toUpperCase() === 'XLM') {
+    return op.asset_type === 'native';
+  }
+  return (
+    op.asset_type !== 'native' &&
+    typeof op.asset_code === 'string' &&
+    op.asset_code.toUpperCase() === expectedAsset.toUpperCase()
+  );
+}
+
+/**
  * Cryptographic Express / Connect HTTP 402 Middleware for Stellar Soroban & Ed25519 Agents.
  *
  * Accepts either:
@@ -79,18 +103,45 @@ export function agentrailX402(config: X402Config) {
         throw new Error('Replay detected: payment proof or nonce already consumed');
       }
 
-      // Case 1: Live 64-hex Stellar Transaction Hash -> verify via Horizon
+      // Case 1: Live 64-hex Stellar Transaction Hash -> verify tx & payment op via Horizon
       if (/^[0-9a-fA-F]{64}$/.test(rawToken)) {
-        const horizon = new Horizon.Server(horizonUrl);
+        const horizon = config.horizonClient || new Horizon.Server(horizonUrl);
         const txRecord = await horizon.transactions().transaction(rawToken).call();
-        if (!txRecord.successful) {
+        if (!txRecord || !txRecord.successful) {
           throw new Error('Stellar transaction did not succeed on ledger');
         }
+
+        const requiredStroops = BigInt(Math.round(config.priceStroops));
+        const opsPage = await horizon.operations().forTransaction(rawToken).call();
+        const records: any[] = Array.isArray(opsPage?.records) ? opsPage.records : [];
+
+        let matchedStroops: bigint | null = null;
+        let matchedPayer: string = txRecord.source_account;
+        for (const op of records) {
+          if (op?.type !== 'payment') continue;
+          if (op.to !== config.recipient) continue;
+          if (!matchesExpectedAsset(op, asset)) continue;
+          const opStroops = parseStellarAmountToStroops(op.amount);
+          if (opStroops !== null && opStroops >= requiredStroops) {
+            matchedStroops = opStroops;
+            if (typeof op.from === 'string' && op.from.length > 0) {
+              matchedPayer = op.from;
+            }
+            break;
+          }
+        }
+
+        if (matchedStroops === null) {
+          throw new Error(
+            `No matching Horizon payment operation found for recipient ${config.recipient} with amount >= ${config.priceStroops} stroops (${asset})`
+          );
+        }
+
         usedProofs.add(rawToken);
         const receipt: X402PaymentReceipt = {
-          payer: txRecord.source_account,
+          payer: matchedPayer,
           recipient: config.recipient,
-          amountStroops: config.priceStroops,
+          amountStroops: Number(matchedStroops),
           asset,
           txHash: rawToken,
           timestamp: Date.now(),
