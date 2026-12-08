@@ -4,6 +4,8 @@ export interface X402Config {
   assetCode?: string;   // 'XLM' | 'USDC' (default: 'XLM')
   networkPassphrase?: string;
   horizonUrl?: string;
+  /** Optional custom/mock Horizon client for testing 64-hex txHash verification. */
+  horizonClient?: any;
   allowFreePaths?: string[];
   maxClockSkewMs?: number;
 }
