@@ -69,3 +69,64 @@ runTests().catch((err) => {
   console.error('Test Failed:', err);
   process.exit(1);
 });
+
+// ============================================================
+// Next.js App Router withX402 Wrapper Tests (Issue #1)
+// ============================================================
+async function runWithX402Tests() {
+  const assert = require('node:assert/strict');
+  const { withX402 } = require('../dist/index.js');
+
+  const config = {
+    recipient: 'GDEMO5SCH2R5W5S63HVMQCXOFGCEXPSE2KL4GYRJY7GRTL4MYDB6M2CKY',
+    priceStroops: 250000,
+    assetCode: 'USDC',
+  };
+
+  let handlerCalled = false;
+  const wrapped = withX402(async (req, ctx) => {
+    handlerCalled = true;
+    return new Response(JSON.stringify({ ok: true, id: ctx?.params?.id }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }, config);
+
+  // 1. Missing x-402-payment-signature returns 402 with challenge JSON & WWW-Authenticate header
+  const reqNoHeader = { headers: new Headers() };
+  const res402 = await wrapped(reqNoHeader, { params: { id: '42' } });
+  assert.equal(res402.status, 402);
+  assert.equal(handlerCalled, false);
+  const wwwAuth = res402.headers.get('www-authenticate');
+  assert.ok(wwwAuth && wwwAuth.includes('protocol="stellar-soroban-x402-v1"'));
+  assert.ok(wwwAuth.includes(`recipient="${config.recipient}"`));
+  assert.ok(wwwAuth.includes(`amount="${config.priceStroops}"`));
+  const body = await res402.json();
+  assert.equal(body.status, 402);
+  assert.equal(body.asset, 'USDC');
+  assert.equal(body.price_stroops, 250000);
+  assert.match(body.nonce, /^[a-f0-9]{24}$/);
+  assert.ok(wwwAuth.includes(`nonce="${body.nonce}"`));
+
+  // 2. Second unauthenticated request generates a fresh unique nonce
+  const res402b = await wrapped({ headers: new Headers() });
+  const bodyB = await res402b.json();
+  assert.notEqual(bodyB.nonce, body.nonce);
+
+  // 3. Present x-402-payment-signature passes through to inner handler with extra args
+  const reqWithHeader = {
+    headers: new Headers({ 'x-402-payment-signature': 'v1:mock-signed-proof' }),
+  };
+  const resOk = await wrapped(reqWithHeader, { params: { id: '42' } });
+  assert.equal(handlerCalled, true);
+  assert.equal(resOk.status, 200);
+  const okBody = await resOk.json();
+  assert.deepEqual(okBody, { ok: true, id: '42' });
+
+  console.log('✅ All 3 withX402 Next.js App Router unit tests passed!');
+}
+
+runWithX402Tests().catch((err) => {
+  console.error('❌ withX402 test failed:', err);
+  process.exit(1);
+});
