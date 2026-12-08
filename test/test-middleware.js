@@ -1,13 +1,14 @@
 const http = require('http');
 const { Keypair } = require('@stellar/stellar-sdk');
-const { agentrailX402, X402AgentClient } = require('../dist/index.js');
+const { agentrailX402, X402AgentClient, buildX402SigningDigest } = require('../dist/index.js');
 
 async function runTests() {
   console.log('--- Testing AgentRail x402 Cryptographic Middleware ---');
 
+  const recipient = 'GBHRSZLBJNR32ERCZT6PE3HJVVQGXT5KWQXGL5SVEPJXUQUDXSDBCWVE';
   const middleware = agentrailX402({
     priceStroops: 1000,
-    recipient: 'GBHRSZLBJNR32ERCZT6PE3HJVVQGXT5KWQXGL5SVEPJXUQUDXSDBCWVE',
+    recipient,
     allowFreePaths: ['/free'],
   });
 
@@ -24,6 +25,27 @@ async function runTests() {
   });
 
   await new Promise((r) => server.listen(3499, r));
+
+  // Secondary short-TTL / bounded-cache middleware for TTL pruning tests
+  const boundedMiddleware = agentrailX402({
+    priceStroops: 1000,
+    recipient,
+    maxClockSkewMs: 60,
+    maxActiveNonces: 5,
+    maxUsedProofs: 10,
+  });
+  const boundedServer = http.createServer((req, res) => {
+    res.status = function (c) { this.statusCode = c; return this; };
+    res.json = function (obj) {
+      this.setHeader('Content-Type', 'application/json');
+      this.end(JSON.stringify(obj));
+      return this;
+    };
+    boundedMiddleware(req, res, () => {
+      res.status(200).json({ success: true, receipt: req.x402Receipt });
+    });
+  });
+  await new Promise((r) => boundedServer.listen(3500, r));
 
   try {
     const buyerKeypair = Keypair.random();
@@ -59,9 +81,43 @@ async function runTests() {
     if (res4.status !== 204) throw new Error(`Expected 204, got ${res4.status}`);
     console.log('  ✓ Test 4 Passed: CORS Pre-flight Passed');
 
-    console.log('\n🎉 ALL CRYPTOGRAPHIC AGENTRAIL X402 TESTS PASSED!\n');
+    // Test 5: Bounded activeNonces cap prevents unbounded memory growth under repeated 402 traffic
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch('http://localhost:3500/api/data');
+      if (r.status !== 402) throw new Error(`Expected 402 on flood req ${i}`);
+    }
+    const statsAfterFlood = boundedMiddleware.getCacheStats();
+    if (statsAfterFlood.activeNonces > 5) {
+      throw new Error(`Expected activeNonces <= 5, got ${statsAfterFlood.activeNonces}`);
+    }
+    console.log(`  ✓ Test 5 Passed: activeNonces Bounded at ${statsAfterFlood.activeNonces} After 20 Unfulfilled 402s`);
+
+    // Test 6: Stale challenge nonce older than maxClockSkewMs is pruned and rejected with HTTP 403
+    const staleChallengeRes = await fetch('http://localhost:3500/api/data');
+    const staleChallenge = await staleChallengeRes.json();
+    await new Promise((r) => setTimeout(r, 90));
+
+    const freshTs = Date.now();
+    const digest = buildX402SigningDigest(recipient, 1000, 'XLM', staleChallenge.nonce, freshTs);
+    const sig = buyerKeypair.sign(digest).toString('base64');
+    const staleVerifyRes = await fetch('http://localhost:3500/api/data', {
+      headers: {
+        'X-402-Payment-Signature': `${buyerKeypair.publicKey()}.${staleChallenge.nonce}.${freshTs}.${sig}`,
+      },
+    });
+    if (staleVerifyRes.status !== 403) {
+      throw new Error(`Expected 403 for expired challenge nonce, got ${staleVerifyRes.status}`);
+    }
+    const statsAfterExpiry = boundedMiddleware.getCacheStats();
+    if (statsAfterExpiry.activeNonces !== 0) {
+      throw new Error(`Expected expired nonces to be pruned to 0, got ${statsAfterExpiry.activeNonces}`);
+    }
+    console.log('  ✓ Test 6 Passed: Expired Challenge Nonces Pruned & Rejected Cleanly with HTTP 403');
+
+    console.log('\n🎉 ALL 6 CRYPTOGRAPHIC AGENTRAIL X402 TESTS PASSED!\n');
   } finally {
     server.close();
+    boundedServer.close();
   }
 }
 
