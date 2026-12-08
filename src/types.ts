@@ -6,6 +6,10 @@ export interface X402Config {
   horizonUrl?: string;
   allowFreePaths?: string[];
   maxClockSkewMs?: number;
+  /** Maximum active unfulfilled challenge nonces retained in memory (default: 10000). */
+  maxActiveNonces?: number;
+  /** Maximum consumed proof entries retained in replay cache (default: 50000). */
+  maxUsedProofs?: number;
 }
 
 export interface X402Challenge {

@@ -25,10 +25,49 @@ export function agentrailX402(config: X402Config) {
   const asset = config.assetCode || 'XLM';
   const horizonUrl = config.horizonUrl || 'https://horizon.stellar.org';
   const maxSkewMs = config.maxClockSkewMs ?? 300_000;
+  const maxActiveNonces = Math.max(1, config.maxActiveNonces ?? 10_000);
+  const maxUsedProofs = Math.max(1, config.maxUsedProofs ?? 50_000);
   const activeNonces = new Map<string, number>();
-  const usedProofs = new Set<string>();
+  const usedProofs = new Map<string, number>();
 
-  return async (req: any, res: any, next: any) => {
+  function pruneCaches(now: number) {
+    // 1. Evict expired challenge nonces older than maxSkewMs
+    for (const [n, issuedAt] of activeNonces) {
+      if (now - issuedAt > maxSkewMs) {
+        activeNonces.delete(n);
+      }
+    }
+    // Enforce hard cap on activeNonces (evict oldest entries first)
+    while (activeNonces.size > maxActiveNonces) {
+      const oldestKey = activeNonces.keys().next().value;
+      if (oldestKey === undefined) break;
+      activeNonces.delete(oldestKey);
+    }
+
+    // 2. Evict expired replay entries older than 2 * maxSkewMs, then enforce hard cap
+    const proofTtlMs = Math.max(maxSkewMs * 2, 1_000);
+    if (usedProofs.size > maxUsedProofs) {
+      for (const [proofKey, recordedAt] of usedProofs) {
+        if (now - recordedAt > proofTtlMs) {
+          usedProofs.delete(proofKey);
+        }
+      }
+      while (usedProofs.size > maxUsedProofs) {
+        const oldestKey = usedProofs.keys().next().value;
+        if (oldestKey === undefined) break;
+        usedProofs.delete(oldestKey);
+      }
+    }
+  }
+
+  function recordUsedProof(key: string, now: number) {
+    usedProofs.set(key, now);
+    if (usedProofs.size > maxUsedProofs) {
+      pruneCaches(now);
+    }
+  }
+
+  const middleware = async (req: any, res: any, next: any) => {
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -43,11 +82,16 @@ export function agentrailX402(config: X402Config) {
       return next();
     }
 
+    const now = Date.now();
+    pruneCaches(now);
+
     const paymentHeader = req.headers['x-402-payment-signature'] || req.headers['authorization'];
     if (!paymentHeader) {
       const nonce = crypto.randomBytes(12).toString('hex');
-      const now = Date.now();
       activeNonces.set(nonce, now);
+      if (activeNonces.size > maxActiveNonces) {
+        pruneCaches(now);
+      }
 
       const challenge: X402Challenge = {
         error: 'Payment Required',
@@ -86,14 +130,14 @@ export function agentrailX402(config: X402Config) {
         if (!txRecord.successful) {
           throw new Error('Stellar transaction did not succeed on ledger');
         }
-        usedProofs.add(rawToken);
+        recordUsedProof(rawToken, now);
         const receipt: X402PaymentReceipt = {
           payer: txRecord.source_account,
           recipient: config.recipient,
           amountStroops: config.priceStroops,
           asset,
           txHash: rawToken,
-          timestamp: Date.now(),
+          timestamp: now,
         };
         req.x402Receipt = receipt;
         res.setHeader('X-402-Payment-Receipt', receipt.txHash);
@@ -108,11 +152,13 @@ export function agentrailX402(config: X402Config) {
 
       const [payer, nonce, tsStr, sigB64] = parts;
       const ts = Number(tsStr);
-      if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > maxSkewMs) {
+      if (!Number.isFinite(ts) || Math.abs(now - ts) > maxSkewMs) {
         throw new Error('Expired or invalid x402 timestamp');
       }
-      if (!activeNonces.has(nonce) || usedProofs.has(nonce)) {
-        throw new Error('Unknown or already-consumed challenge nonce');
+      const nonceIssuedAt = activeNonces.get(nonce);
+      if (nonceIssuedAt === undefined || now - nonceIssuedAt > maxSkewMs || usedProofs.has(nonce)) {
+        activeNonces.delete(nonce);
+        throw new Error('Unknown, expired, or already-consumed challenge nonce');
       }
 
       const digest = buildX402SigningDigest(config.recipient, config.priceStroops, asset, nonce, ts);
@@ -122,8 +168,8 @@ export function agentrailX402(config: X402Config) {
         throw new Error('Ed25519 signature verification failed for payer');
       }
 
-      usedProofs.add(nonce);
-      usedProofs.add(rawToken);
+      recordUsedProof(nonce, now);
+      recordUsedProof(rawToken, now);
       activeNonces.delete(nonce);
 
       const receipt: X402PaymentReceipt = {
@@ -144,6 +190,13 @@ export function agentrailX402(config: X402Config) {
       });
     }
   };
+
+  (middleware as any).getCacheStats = () => ({
+    activeNonces: activeNonces.size,
+    usedProofs: usedProofs.size,
+  });
+
+  return middleware;
 }
 
 /**
